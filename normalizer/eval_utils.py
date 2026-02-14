@@ -45,7 +45,8 @@ def write_manifest(
     Returns:
         Path to the manifest file.
     """
-    model_id = model_id.replace("/", "-")
+    # Use basename to shorten long checkpoint paths before sanitizing
+    model_id = os.path.basename(model_id).replace(".nemo", "").replace("/", "-")
     dataset_path = dataset_path.replace("/", "-")
     dataset_name = dataset_name.replace("/", "-")
 
@@ -75,7 +76,7 @@ def write_manifest(
         else len(references) * [None]
     )
 
-    basedir = "./results/"
+    basedir = os.environ.get("EVAL_RESULTS_DIR", "./results/")
     if not os.path.exists(basedir):
         os.makedirs(basedir)
 

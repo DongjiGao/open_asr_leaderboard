@@ -11,6 +11,7 @@ from tqdm import tqdm
 from datasets import load_dataset
 from normalizer import data_utils
 from nemo.collections.asr.models import ASRModel
+from nemo.collections.asr.parts.mixins.transcription import TranscribeConfig
 import time
 
 
@@ -54,6 +55,19 @@ def main(args):
     asr_model.to(compute_dtype)
     asr_model.eval()
 
+    # Build transcribe override config (bypasses internal code path that crashes
+    # when get_transcribe_config() returns None for streaming RNNT models)
+    override_cfg = asr_model.get_transcribe_config()
+    if override_cfg is None:
+        override_cfg = TranscribeConfig()
+    override_cfg.batch_size = args.batch_size
+    override_cfg.verbose = False
+    override_cfg.num_workers = 1
+    # For streaming/CHAT models, set chunk_size from the model's attribute
+    if hasattr(asr_model, 'chat_chunk_size') and asr_model.chat_chunk_size is not None:
+        override_cfg.chunk_size = asr_model.chat_chunk_size
+        print(f"Streaming model detected, using chunk_size={override_cfg.chunk_size}")
+
     # Load dataset using the HuggingFace dataset repository
     print(f"Loading dataset: {args.dataset} with config: {CONFIG_NAME}")
 
@@ -61,11 +75,22 @@ def main(args):
     
     if args.max_eval_samples is not None and args.max_eval_samples > 0:
         print(f"Subsampling dataset to first {args.max_eval_samples} samples!")
-        dataset = dataset.select(range(min(args.max_eval_samples, len(dataset))))
+        if args.streaming:
+            dataset = dataset.take(args.max_eval_samples)
+        else:
+            dataset = dataset.select(range(min(args.max_eval_samples, len(dataset))))
 
     # Configure decoding strategy
     if asr_model.cfg.decoding.strategy != "beam":
-        asr_model.cfg.decoding.strategy = "greedy_batch"
+        from omegaconf import open_dict
+        # Use non-batched greedy for streaming/CHAT models to avoid
+        # chunk_frame_lengths incompatibility in greedy_batch path
+        is_streaming = hasattr(asr_model, 'chat_chunk_size') and asr_model.chat_chunk_size is not None
+        asr_model.cfg.decoding.strategy = "greedy" if is_streaming else "greedy_batch"
+        if hasattr(asr_model.cfg.decoding, 'greedy'):
+            with open_dict(asr_model.cfg.decoding):
+                asr_model.cfg.decoding.greedy.loop_labels = False
+                asr_model.cfg.decoding.greedy.use_cuda_graph_decoder = False
         asr_model.change_decoding_strategy(asr_model.cfg.decoding)
 
     def download_audio_files(batch):
@@ -156,7 +181,7 @@ def main(args):
             if 'canary' in args.model_id:
                 transcriptions = asr_model.transcribe(audio_files, batch_size=args.batch_size, verbose=False, pnc=pnc, num_workers=1, source_lang=LANGUAGE, target_lang=LANGUAGE)
             else:
-                transcriptions = asr_model.transcribe(audio_files, batch_size=args.batch_size, verbose=False, num_workers=1)
+                transcriptions = asr_model.transcribe(audio_files, override_config=override_cfg)
         end_time = time.time()
         
         if warmup_round == 1:
@@ -190,8 +215,14 @@ def main(args):
 
     print("Results saved at path:", os.path.abspath(manifest_path))
 
+    # Filter out empty references before WER calculation (some datasets have empty text)
+    filtered = [(r, p) for r, p in zip(references, predictions) if r.strip()]
+    if len(filtered) < len(references):
+        print(f"Filtered out {len(references) - len(filtered)} empty references")
+    filtered_refs, filtered_preds = zip(*filtered) if filtered else ([], [])
+
     # Calculate metrics
-    wer = wer_metric.compute(references=references, predictions=predictions)
+    wer = wer_metric.compute(references=list(filtered_refs), predictions=list(filtered_preds))
     wer = round(100 * wer, 2)
 
     audio_length = sum(all_data["durations"])
